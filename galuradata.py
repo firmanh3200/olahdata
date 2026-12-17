@@ -1,383 +1,505 @@
 
 import streamlit as st
 import pandas as pd
-import requests
 import json
+import io
 import re
-import time
-from io import BytesIO
 from datetime import datetime
 
-# =========================================================
-# KONFIGURASI APLIKASI
-# =========================================================
+# ============================================================
+# 1. KONFIGURASI APLIKASI
+# ============================================================
 
 st.set_page_config(
-    page_title="GALURA Statistical Data Classifier",
+    page_title="Klasifikasi Data GALURA",
     page_icon="📊",
-    layout="wide"
+    layout="wide",
+    initial_sidebar_state="expanded"
 )
 
 API_URL = "https://galura.jabarprov.go.id/api/search"
 
-DEFAULT_PER_PAGE = 100
+PER_PAGE = 100
+MAX_PAGES = 1000
 
-# =========================================================
-# CSS
-# =========================================================
+KATEGORI = [
+    "Statistik",
+    "Bukan Statistik",
+    "Perlu Verifikasi"
+]
 
-st.markdown("""
-<style>
-.main {
-    background-color: #f7f9fc;
+# ============================================================
+# 2. KOMPONEN JAVASCRIPT UNTUK MENGAMBIL DATA GALURA
+# ============================================================
+# Pengambilan data dilakukan dari browser pengguna.
+# Dengan demikian, permintaan tidak berasal dari IP server
+# Streamlit Community Cloud.
+# ============================================================
+
+HTML = """
+<div id="galura-container">
+    <button id="galura-fetch-button">
+        Ambil Data dari GALURA
+    </button>
+
+    <div id="galura-progress">
+        Siap mengambil data.
+    </div>
+
+    <div id="galura-progress-bar">
+        <div id="galura-progress-fill"></div>
+    </div>
+</div>
+"""
+
+CSS = """
+#galura-container {
+    padding: 10px 0 15px 0;
+    font-family: sans-serif;
 }
-.metric-card {
-    background: white;
-    padding: 18px;
-    border-radius: 12px;
-    border: 1px solid #e5e7eb;
-}
-.stButton button {
+
+#galura-fetch-button {
+    background: #087e69;
+    color: white;
+    border: none;
     border-radius: 8px;
+    padding: 12px 22px;
+    font-size: 15px;
     font-weight: 600;
+    cursor: pointer;
 }
-</style>
-""", unsafe_allow_html=True)
 
-# =========================================================
-# JUDUL
-# =========================================================
+#galura-fetch-button:hover {
+    background: #066653;
+}
 
-st.title("📊 GALURA Statistical Data Classifier")
+#galura-fetch-button:disabled {
+    opacity: 0.6;
+    cursor: wait;
+}
 
-st.markdown("""
-Aplikasi klasifikasi dataset Open Data Jawa Barat
-berdasarkan konsep statistik resmi BPS.
+#galura-progress {
+    margin-top: 14px;
+    font-size: 13px;
+    color: var(--text-color);
+}
 
-**Kategori klasifikasi:**
-- 🟢 Statistik
-- 🔴 Bukan Statistik
-- 🟡 Perlu Verifikasi
-""")
+#galura-progress-bar {
+    margin-top: 8px;
+    height: 8px;
+    width: 100%;
+    background: var(--secondary-background-color);
+    border-radius: 10px;
+    overflow: hidden;
+}
 
-st.divider()
+#galura-progress-fill {
+    height: 100%;
+    width: 0%;
+    background: #087e69;
+    transition: width 0.2s ease;
+}
+"""
 
-# =========================================================
-# FUNGSI PENCARIAN DATA DALAM RESPONSE API
-# =========================================================
+JS = r"""
+export default function(component) {
 
-def find_dataset_list(obj):
-    """
-    Mencari daftar dataset dalam berbagai bentuk
-    struktur JSON API.
-    """
+    const {
+        parentElement,
+        setStateValue
+    } = component;
 
-    candidates = []
+    const button = parentElement.querySelector(
+        "#galura-fetch-button"
+    );
 
-    def recursive_search(x):
+    const status = parentElement.querySelector(
+        "#galura-progress"
+    );
 
-        if isinstance(x, list):
-            if x and all(isinstance(i, dict) for i in x):
-                if any(
-                    any(k in i for k in [
-                        "name", "title", "dataset_name"
-                    ])
-                    for i in x
-                ):
-                    candidates.append(x)
+    const progressFill = parentElement.querySelector(
+        "#galura-progress-fill"
+    );
 
-            for item in x:
-                recursive_search(item)
+    if (!button || !status || !progressFill) {
+        return;
+    }
 
-        elif isinstance(x, dict):
-            for value in x.values():
-                recursive_search(value)
+    const API_URL =
+        "https://galura.jabarprov.go.id/api/search";
 
-    recursive_search(obj)
+    const PER_PAGE = 100;
+    const MAX_PAGES = 1000;
 
-    if candidates:
-        return max(candidates, key=len)
+    function showProgress(message, percent) {
+        status.textContent = message;
 
-    return []
+        progressFill.style.width =
+            Math.min(100, Math.max(0, percent)) + "%";
+    }
 
+    // --------------------------------------------------------
+    // Mencari daftar dataset di dalam respons JSON
+    // --------------------------------------------------------
 
-def find_total(obj):
-    """
-    Membaca total data dari metadata pagination API.
-    """
+    function findDatasetList(obj, depth = 0) {
 
-    keys = [
-        "total_data",
-        "total",
-        "total_records",
-        "total_items",
-        "total_count"
-    ]
-
-    def recursive_search(x):
-
-        if isinstance(x, dict):
-            for key in keys:
-                value = x.get(key)
-
-                if isinstance(value, (int, float)):
-                    return int(value)
-
-            for value in x.values():
-                result = recursive_search(value)
-
-                if result is not None:
-                    return result
-
-        return None
-
-    return recursive_search(obj)
-
-
-def get_field(item, fields, default=""):
-
-    for field in fields:
-        value = item.get(field)
-
-        if value is not None:
-            if isinstance(value, (str, int, float)):
-                return str(value)
-
-            if isinstance(value, list):
-                return ", ".join(map(str, value))
-
-    return default
-
-
-# =========================================================
-# MENGAMBIL DATA API
-# =========================================================
-
-def fetch_galura(per_page=100, max_pages=1000):
-
-    all_data = []
-    page = 1
-    total_data = None
-
-    progress = st.progress(0)
-    status = st.empty()
-
-    session = requests.Session()
-
-    session.headers.update({
-        "User-Agent": "Mozilla/5.0 GALURA-Data-Classifier",
-        "Accept": "application/json"
-    })
-
-    while page <= max_pages:
-
-        params = {
-            "q": "",
-            "sort": "mdate:desc",
-            "page": page,
-            "per_page": per_page,
-            "where": json.dumps({
-                "category": [
-                    "dataset",
-                    "dataset_kabkot"
-                ],
-                "kode_wilayah": ["32"]
-            }, separators=(",", ":"))
+        if (!obj || depth > 10) {
+            return null;
         }
 
-        status.info(f"Mengambil halaman {page}...")
+        if (Array.isArray(obj)) {
 
-        try:
-            response = session.get(
-                API_URL,
-                params=params,
-                timeout=60
-            )
-
-            response.raise_for_status()
-
-            result = response.json()
-
-            if page == 1:
-                total_data = find_total(result)
-
-            records = find_dataset_list(result)
-
-            if not records:
-                break
-
-            all_data.extend(records)
-
-            if total_data:
-                progress.progress(
-                    min(len(all_data) / total_data, 1.0)
+            const valid = obj.some(item =>
+                item &&
+                typeof item === "object" &&
+                (
+                    "name" in item ||
+                    "title" in item ||
+                    "dataset_name" in item
                 )
+            );
 
-                if len(all_data) >= total_data:
-                    break
+            if (valid) {
+                return obj;
+            }
 
-            elif len(records) < per_page:
-                break
+            return null;
+        }
 
-            page += 1
+        if (typeof obj !== "object") {
+            return null;
+        }
 
-            # Mengurangi beban permintaan ke server
-            time.sleep(0.15)
+        const preferredKeys = [
+            "data",
+            "results",
+            "items",
+            "records",
+            "datasets",
+            "list"
+        ];
 
-        except requests.exceptions.RequestException as e:
-            st.error(
-                f"Gagal mengambil halaman {page}: {e}"
-            )
-            break
+        for (const key of preferredKeys) {
 
-        except (ValueError, TypeError) as e:
-            st.error(f"Format respons API tidak valid: {e}")
-            break
+            if (key in obj) {
 
-    progress.empty()
-    status.empty()
+                const found = findDatasetList(
+                    obj[key],
+                    depth + 1
+                );
 
-    # Menghilangkan duplikasi berdasarkan ID atau URL
-    unique = {}
+                if (found) {
+                    return found;
+                }
+            }
+        }
 
-    for item in all_data:
-        key = (
-            str(item.get("id"))
-            if item.get("id") is not None
-            else str(item.get("slug") or item.get("name"))
-        )
+        for (const [key, value] of Object.entries(obj)) {
 
-        unique[key] = item
+            if (preferredKeys.includes(key)) {
+                continue;
+            }
 
-    return list(unique.values()), total_data
+            const found = findDatasetList(
+                value,
+                depth + 1
+            );
 
+            if (found) {
+                return found;
+            }
+        }
 
-# =========================================================
-# NORMALISASI DATASET
-# =========================================================
+        return null;
+    }
 
-def normalize_data(raw_data):
+    // --------------------------------------------------------
+    // Mencari informasi jumlah halaman dari respons API
+    // --------------------------------------------------------
 
-    rows = []
+    function findTotalPages(obj, depth = 0) {
 
-    for item in raw_data:
+        if (!obj || typeof obj !== "object" || depth > 8) {
+            return null;
+        }
 
-        name = get_field(
-            item,
-            ["name", "title", "dataset_name"]
-        )
+        const keys = [
+            "total_pages",
+            "totalPages",
+            "last_page",
+            "lastPage",
+            "pages"
+        ];
 
-        description = get_field(
-            item,
-            ["description", "notes", "abstract"]
-        )
+        for (const key of keys) {
 
-        organization = get_field(
-            item,
-            [
-                "organization_name",
-                "organization",
-                "publisher_name"
+            const value = obj[key];
+
+            if (
+                keys.includes(key) &&
+                Number.isFinite(Number(value)) &&
+                Number(value) >= 1
+            ) {
+                return Number(value);
+            }
+        }
+
+        for (const value of Object.values(obj)) {
+
+            if (value && typeof value === "object") {
+
+                const result = findTotalPages(
+                    value,
+                    depth + 1
+                );
+
+                if (result) {
+                    return result;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    // --------------------------------------------------------
+    // Mengambil satu halaman API
+    // --------------------------------------------------------
+
+    async function fetchPage(page) {
+
+        const where = {
+            category: [
+                "dataset",
+                "dataset_kabkot"
+            ],
+            kode_wilayah: [
+                "32"
             ]
-        )
+        };
 
-        topic = get_field(
-            item,
-            ["topic_name", "topic", "category_name"]
-        )
+        const params = new URLSearchParams({
+            q: "",
+            sort: "mdate:desc",
+            page: String(page),
+            per_page: String(PER_PAGE),
+            where: JSON.stringify(where)
+        });
 
-        tags = get_field(
-            item,
-            ["tags", "tag"]
-        )
+        const response = await fetch(
+            API_URL + "?" + params.toString(),
+            {
+                method: "GET",
+                headers: {
+                    "Accept": "application/json"
+                },
+                credentials: "omit"
+            }
+        );
 
-        dimension = get_field(
-            item,
-            ["dimension", "temporal", "tahun"]
-        )
+        if (!response.ok) {
 
-        category = get_field(
-            item,
-            ["category"]
-        )
+            const body = await response.text();
 
-        wilayah = get_field(
-            item,
-            ["kode_wilayah", "wilayah"]
-        )
+            throw new Error(
+                "HTTP " + response.status +
+                " - " + body.substring(0, 300)
+            );
+        }
 
-        dataset_id = get_field(
-            item,
-            ["id", "slug"]
-        )
+        return await response.json();
+    }
 
-        rows.append({
-            "ID": dataset_id,
-            "Nama Dataset": name,
-            "Deskripsi": description,
-            "Produsen Data": organization,
-            "Urusan/Topik": topic,
-            "Tags": tags,
-            "Periode": dimension,
-            "Kategori API": category,
-            "Kode Wilayah": wilayah
-        })
+    // --------------------------------------------------------
+    // Proses pengambilan seluruh halaman
+    // --------------------------------------------------------
 
-    return pd.DataFrame(rows)
+    async function fetchAllData() {
 
+        button.disabled = true;
 
-# =========================================================
-# MESIN KLASIFIKASI
-# =========================================================
+        showProgress(
+            "Menghubungi API GALURA...",
+            0
+        );
+
+        try {
+
+            let allRows = [];
+            let totalPages = null;
+
+            for (
+                let page = 1;
+                page <= MAX_PAGES;
+                page++
+            ) {
+
+                const payload = await fetchPage(page);
+
+                const rows = findDatasetList(payload);
+
+                if (!rows) {
+
+                    if (page === 1) {
+                        throw new Error(
+                            "Struktur respons API tidak dikenali. " +
+                            "Daftar dataset tidak ditemukan."
+                        );
+                    }
+
+                    break;
+                }
+
+                if (rows.length === 0) {
+                    break;
+                }
+
+                allRows.push(...rows);
+
+                if (totalPages === null) {
+                    totalPages = findTotalPages(payload);
+                }
+
+                let percent = 0;
+
+                if (totalPages) {
+                    percent = page / totalPages * 100;
+                } else {
+                    percent = Math.min(
+                        95,
+                        page / MAX_PAGES * 100
+                    );
+                }
+
+                showProgress(
+                    "Mengambil halaman " + page +
+                    (totalPages
+                        ? " dari " + totalPages
+                        : "") +
+                    " | Dataset terkumpul: " +
+                    allRows.length.toLocaleString("id-ID"),
+                    percent
+                );
+
+                if (totalPages && page >= totalPages) {
+                    break;
+                }
+
+                if (!totalPages && rows.length < PER_PAGE) {
+                    break;
+                }
+
+                await new Promise(
+                    resolve => setTimeout(resolve, 100)
+                );
+            }
+
+            if (allRows.length === 0) {
+                throw new Error(
+                    "Tidak ada dataset yang berhasil diambil."
+                );
+            }
+
+            showProgress(
+                "Pengambilan selesai. " +
+                allRows.length.toLocaleString("id-ID") +
+                " dataset berhasil diperoleh.",
+                100
+            );
+
+            // Kirim hasil ke Python Streamlit
+            setStateValue("datasets", allRows);
+            setStateValue("fetch_error", "");
+            setStateValue("fetch_count", allRows.length);
+            setStateValue(
+                "fetch_timestamp",
+                new Date().toISOString()
+            );
+
+        } catch (error) {
+
+            const message =
+                error && error.message
+                    ? error.message
+                    : String(error);
+
+            showProgress(
+                "GAGAL: " + message,
+                0
+            );
+
+            setStateValue("fetch_error", message);
+
+        } finally {
+
+            button.disabled = false;
+        }
+    }
+
+    button.onclick = fetchAllData;
+
+    return () => {
+        button.onclick = null;
+    };
+}
+"""
+
+galura_component = st.components.v2.component(
+    "galura_browser_fetcher",
+    html=HTML,
+    css=CSS,
+    js=JS
+)
+
+# ============================================================
+# 3. KAMUS KLASIFIKASI
+# ============================================================
 
 STATISTIC_WORDS = [
     "jumlah",
     "persentase",
+    "prosentase",
     "proporsi",
     "rasio",
     "indeks",
     "rata-rata",
+    "rerata",
     "tingkat",
     "distribusi",
     "prevalensi",
     "pertumbuhan",
     "produktivitas",
+    "perbandingan",
     "persentase penduduk",
-    "angka harapan"
-]
-
-ADMIN_WORDS = [
-    "daftar nama",
-    "nama lengkap",
-    "nomor induk",
-    "nik",
-    "nip",
-    "register",
-    "log aktivitas",
-    "nomor surat",
-    "daftar surat",
-    "alamat lengkap",
-    "identitas pribadi",
-    "daftar penerima",
-    "nomor dokumen"
+    "angka kemiskinan",
+    "angka pengangguran",
+    "laju pertumbuhan",
+    "tingkat pendidikan",
+    "tingkat partisipasi"
 ]
 
 AGGREGATE_WORDS = [
     "berdasarkan kecamatan",
     "berdasarkan kabupaten",
-    "berdasarkan kabupaten/kota",
+    "berdasarkan kota",
     "menurut kecamatan",
     "menurut kabupaten",
+    "menurut kota",
     "per kecamatan",
     "per kabupaten",
-    "per kabupaten/kota",
+    "per kota",
     "per tahun",
+    "per bulan",
     "menurut jenis kelamin",
     "menurut kelompok umur",
     "menurut golongan",
     "menurut kategori",
+    "rekapitulasi",
     "agregat",
-    "rekapitulasi"
+    "tabulasi",
+    "series",
+    "time series"
 ]
 
 RAW_WORDS = [
@@ -387,482 +509,331 @@ RAW_WORDS = [
     "record individual",
     "catatan transaksi",
     "register administrasi",
-    "daftar individual"
+    "daftar individual",
+    "data mikro",
+    "microdata",
+    "identitas individu",
+    "data nominatif"
 ]
 
+ADMIN_WORDS = [
+    "nik",
+    "nomor induk kependudukan",
+    "nip",
+    "nama lengkap",
+    "alamat lengkap",
+    "nomor telepon pribadi",
+    "nomor identitas",
+    "nomor kartu keluarga",
+    "tanggal lahir individu",
+    "nomor dokumen",
+    "daftar nama pegawai",
+    "daftar nama penduduk",
+    "daftar nama siswa",
+    "daftar nama pasien"
+]
+
+# ============================================================
+# 4. FUNGSI NORMALISASI DATA
+# ============================================================
+
+def clean_text(value):
+
+    if value is None:
+        return ""
+
+    if isinstance(value, list):
+
+        return ", ".join(
+            clean_text(x)
+            for x in value
+        )
+
+    if isinstance(value, dict):
+
+        return json.dumps(
+            value,
+            ensure_ascii=False
+        )
+
+    return str(value).strip()
+
+
+def get_field(row, possible_names):
+
+    if not isinstance(row, dict):
+        return ""
+
+    for name in possible_names:
+
+        if name in row:
+            return clean_text(row.get(name))
+
+    return ""
+
+
+def normalize_data(raw_data):
+
+    hasil = []
+
+    for item in raw_data:
+
+        if not isinstance(item, dict):
+            continue
+
+        nama = get_field(
+            item,
+            [
+                "name",
+                "title",
+                "dataset_name",
+                "nama_dataset",
+                "judul"
+            ]
+        )
+
+        deskripsi = get_field(
+            item,
+            [
+                "description",
+                "deskripsi",
+                "abstract",
+                "summary",
+                "keterangan"
+            ]
+        )
+
+        topik = get_field(
+            item,
+            [
+                "topic_name",
+                "topic",
+                "topik",
+                "tema"
+            ]
+        )
+
+        instansi = get_field(
+            item,
+            [
+                "organization_name",
+                "organization",
+                "organisasi",
+                "nama_instansi",
+                "opd"
+            ]
+        )
+
+        kategori_api = get_field(
+            item,
+            [
+                "category",
+                "kategori"
+            ]
+        )
+
+        kode_wilayah = get_field(
+            item,
+            [
+                "kode_wilayah",
+                "region_code"
+            ]
+        )
+
+        tags = get_field(
+            item,
+            [
+                "tags",
+                "tag"
+            ]
+        )
+
+        tanggal = get_field(
+            item,
+            [
+                "mdate",
+                "updated_at",
+                "modified",
+                "created_at"
+            ]
+        )
+
+        status = get_field(
+            item,
+            [
+                "status"
+            ]
+        )
+
+        if not nama:
+            nama = "(Nama dataset tidak tersedia)"
+
+        hasil.append({
+            "Nama Dataset": nama,
+            "Deskripsi": deskripsi,
+            "Topik": topik,
+            "Instansi": instansi,
+            "Kategori API": kategori_api,
+            "Kode Wilayah": kode_wilayah,
+            "Tags": tags,
+            "Tanggal Pembaruan": tanggal,
+            "Status API": status
+        })
+
+    return pd.DataFrame(hasil)
+
+
+# ============================================================
+# 5. FUNGSI KLASIFIKASI DATA STATISTIK
+# ============================================================
 
 def classify_dataset(row):
 
-    title = str(row["Nama Dataset"]).lower()
-    description = str(row["Deskripsi"]).lower()
-    tags = str(row["Tags"]).lower()
+    nama = clean_text(
+        row.get("Nama Dataset", "")
+    ).lower()
 
-    text = f"{title} {description} {tags}"
+    deskripsi = clean_text(
+        row.get("Deskripsi", "")
+    ).lower()
 
-    score = 0
-    reasons = []
+    topik = clean_text(
+        row.get("Topik", "")
+    ).lower()
 
-    # 1. Identifikasi indikator kuantitatif
+    tags = clean_text(
+        row.get("Tags", "")
+    ).lower()
 
-    statistical_hits = [
-        word for word in STATISTIC_WORDS
-        if re.search(r"\b" + re.escape(word) + r"\b", title)
+    teks = " ".join([
+        nama,
+        deskripsi,
+        topik,
+        tags
+    ])
+
+    skor = 0
+    alasan = []
+
+    # -----------------------------------------
+    # Indikasi statistik
+    # -----------------------------------------
+
+    statistik = [
+        kata for kata in STATISTIC_WORDS
+        if kata in teks
     ]
 
-    if statistical_hits:
-        score += 3
-        reasons.append(
-            "Judul mengandung karakteristik/indikator kuantitatif: "
-            + ", ".join(statistical_hits)
+    if statistik:
+        skor += 2
+        alasan.append(
+            "Memuat indikator statistik: " +
+            ", ".join(statistik[:5])
         )
 
-    # 2. Identifikasi agregasi
+    # -----------------------------------------
+    # Indikasi data agregat
+    # -----------------------------------------
 
-    aggregate_hits = [
-        word for word in AGGREGATE_WORDS
-        if word in text
+    agregat = [
+        kata for kata in AGGREGATE_WORDS
+        if kata in teks
     ]
 
-    if aggregate_hits:
-        score += 3
-        reasons.append(
-            "Terdapat indikasi pengelompokan atau agregasi data."
+    if agregat:
+        skor += 3
+        alasan.append(
+            "Mengandung karakteristik agregasi atau tabulasi"
         )
 
-    # 3. Identifikasi satuan pengukuran
+    # -----------------------------------------
+    # Indikasi data mentah/mikro
+    # -----------------------------------------
 
-    units = [
-        "orang",
-        "jiwa",
-        "unit",
-        "persen",
-        "%",
-        "dokumen",
-        "rupiah",
-        "kilometer",
-        "hektar",
-        "ton",
-        "kasus",
-        "rumah tangga",
-        "usaha"
+    mentah = [
+        kata for kata in RAW_WORDS
+        if kata in teks
     ]
 
-    unit_hits = [
-        unit for unit in units
-        if unit in text
+    if mentah:
+        skor -= 4
+        alasan.append(
+            "Terindikasi data mentah atau data individual"
+        )
+
+    # -----------------------------------------
+    # Indikasi administrasi individual
+    # -----------------------------------------
+
+    administrasi = [
+        kata for kata in ADMIN_WORDS
+        if kata in teks
     ]
 
-    if unit_hits:
-        score += 1
-        reasons.append(
-            "Ditemukan indikasi satuan pengukuran."
+    if administrasi:
+        skor -= 4
+        alasan.append(
+            "Terindikasi memuat identitas atau catatan administrasi individual"
         )
 
-    # 4. Identifikasi catatan individual
+    # -----------------------------------------
+    # Pengambilan keputusan
+    # -----------------------------------------
 
-    admin_hits = [
-        word for word in ADMIN_WORDS
-        if word in text
-    ]
+    if mentah or administrasi:
 
-    raw_hits = [
-        word for word in RAW_WORDS
-        if word in text
-    ]
+        klasifikasi = "Perlu Verifikasi"
 
-    if admin_hits:
-        score -= 4
-        reasons.append(
-            "Terdapat indikasi data identitas atau register administrasi."
-        )
+    elif skor >= 3:
 
-    if raw_hits:
-        score -= 4
-        reasons.append(
-            "Terdapat indikasi data mentah atau catatan individual."
-        )
+        klasifikasi = "Statistik"
 
-    # 5. Evaluasi deskripsi
+    elif skor <= -2:
 
-    if len(description.strip()) < 30:
-        reasons.append(
-            "Deskripsi terlalu singkat untuk memastikan konsep data."
-        )
-
-    if not reasons:
-        reasons.append(
-            "Belum ditemukan informasi yang cukup untuk klasifikasi."
-        )
-
-    # KEPUTUSAN
-
-    if admin_hits or raw_hits:
-        classification = "Bukan Statistik"
-        confidence = "Sedang"
-
-    elif score >= 5:
-        classification = "Statistik"
-        confidence = "Sedang"
-
-    elif score <= -3:
-        classification = "Bukan Statistik"
-        confidence = "Sedang"
+        klasifikasi = "Bukan Statistik"
 
     else:
-        classification = "Perlu Verifikasi"
-        confidence = "Rendah"
+
+        klasifikasi = "Perlu Verifikasi"
+
+    if not alasan:
+        alasan.append(
+            "Informasi belum cukup untuk menentukan klasifikasi"
+        )
 
     return pd.Series({
-        "Klasifikasi Otomatis": classification,
-        "Skor": score,
-        "Keyakinan": confidence,
-        "Alasan Klasifikasi": "; ".join(reasons),
-        "Klasifikasi Final": classification,
-        "Status Verifikasi": "Belum Diverifikasi"
+        "Klasifikasi Otomatis": klasifikasi,
+        "Skor Klasifikasi": skor,
+        "Alasan Klasifikasi": "; ".join(alasan)
     })
 
 
-# =========================================================
-# SIDEBAR
-# =========================================================
+def run_classification(df):
 
-st.sidebar.title("⚙️ Pengaturan")
+    if df.empty:
+        return df
 
-per_page = st.sidebar.selectbox(
-    "Jumlah data per halaman API",
-    [20, 50, 100],
-    index=2
-)
-
-st.sidebar.markdown("---")
-
-st.sidebar.info("""
-**Sumber data**
-
-GALURA Open Data Jawa Barat
-
-Kategori:
-- dataset
-- dataset_kabkot
-
-Kode wilayah:
-32 (Jawa Barat)
-""")
-
-# =========================================================
-# SINKRONISASI API
-# =========================================================
-
-if "df" not in st.session_state:
-    st.session_state.df = pd.DataFrame()
-
-if st.sidebar.button(
-    "🔄 Sinkronisasi Data GALURA",
-    type="primary",
-    use_container_width=True
-):
-
-    with st.spinner("Mengambil seluruh dataset GALURA..."):
-
-        raw, total = fetch_galura(per_page)
-
-        if raw:
-
-            df = normalize_data(raw)
-
-            result = df.apply(
-                classify_dataset,
-                axis=1
-            )
-
-            df = pd.concat(
-                [df, result],
-                axis=1
-            )
-
-            st.session_state.df = df
-
-            st.session_state.sync_time = datetime.now()
-
-            st.session_state.api_total = total
-
-            st.sidebar.success(
-                f"{len(df):,} dataset berhasil dibaca."
-            )
-
-        else:
-            st.sidebar.error(
-                "Tidak ada dataset yang berhasil dibaca."
-            )
-
-
-# =========================================================
-# DASHBOARD
-# =========================================================
-
-df = st.session_state.df
-
-if df.empty:
-
-    st.info(
-        "Klik tombol Sinkronisasi Data GALURA "
-        "untuk mulai mengambil dataset."
+    hasil = df.apply(
+        classify_dataset,
+        axis=1
     )
 
-    st.stop()
-
-total = len(df)
-
-stat = (
-    df["Klasifikasi Final"] == "Statistik"
-).sum()
-
-nonstat = (
-    df["Klasifikasi Final"] == "Bukan Statistik"
-).sum()
-
-verify = (
-    df["Klasifikasi Final"] == "Perlu Verifikasi"
-).sum()
-
-st.subheader("Ringkasan Hasil Klasifikasi")
-
-c1, c2, c3, c4 = st.columns(4)
-
-c1.metric("Total Dataset", f"{total:,}")
-c2.metric("Statistik", f"{stat:,}")
-c3.metric("Bukan Statistik", f"{nonstat:,}")
-c4.metric("Perlu Verifikasi", f"{verify:,}")
-
-# =========================================================
-# GRAFIK
-# =========================================================
-
-st.divider()
-
-left, right = st.columns(2)
-
-with left:
-
-    st.subheader("Komposisi Klasifikasi")
-
-    chart = (
-        df["Klasifikasi Final"]
-        .value_counts()
-        .rename_axis("Kategori")
-        .reset_index(name="Jumlah")
-    )
-
-    st.bar_chart(
-        chart.set_index("Kategori")
-    )
-
-with right:
-
-    st.subheader("Klasifikasi Berdasarkan Produsen")
-
-    produsen = (
-        df.groupby(
-            ["Produsen Data", "Klasifikasi Final"]
-        )
-        .size()
-        .unstack(fill_value=0)
-    )
-
-    st.dataframe(
-        produsen,
-        use_container_width=True
-    )
-
-# =========================================================
-# FILTER
-# =========================================================
-
-st.divider()
-
-st.subheader("Eksplorasi Dataset")
-
-f1, f2, f3 = st.columns(3)
-
-with f1:
-
-    pilihan = st.multiselect(
-        "Klasifikasi",
+    return pd.concat(
         [
-            "Statistik",
-            "Bukan Statistik",
-            "Perlu Verifikasi"
+            df.reset_index(drop=True),
+            hasil.reset_index(drop=True)
         ],
-        default=[
-            "Statistik",
-            "Bukan Statistik",
-            "Perlu Verifikasi"
-        ]
+        axis=1
     )
 
-with f2:
 
-    opd_list = sorted(
-        df["Produsen Data"].dropna().unique()
-    )
+# ============================================================
+# 6. FUNGSI EKSPOR EXCEL
+# ============================================================
 
-    opd = st.selectbox(
-        "Produsen Data",
-        ["Semua"] + list(opd_list)
-    )
+def create_excel(data):
 
-with f3:
-
-    search = st.text_input(
-        "Cari nama dataset"
-    )
-
-filtered = df[
-    df["Klasifikasi Final"].isin(pilihan)
-].copy()
-
-if opd != "Semua":
-    filtered = filtered[
-        filtered["Produsen Data"] == opd
-    ]
-
-if search:
-    filtered = filtered[
-        filtered["Nama Dataset"].str.contains(
-            search,
-            case=False,
-            na=False
-        )
-    ]
-
-# =========================================================
-# TABEL DATASET
-# =========================================================
-
-st.write(
-    f"Menampilkan **{len(filtered):,} dataset**"
-)
-
-display_columns = [
-    "ID",
-    "Nama Dataset",
-    "Produsen Data",
-    "Urusan/Topik",
-    "Klasifikasi Otomatis",
-    "Klasifikasi Final",
-    "Keyakinan",
-    "Alasan Klasifikasi"
-]
-
-st.dataframe(
-    filtered[display_columns],
-    use_container_width=True,
-    hide_index=True,
-    height=500
-)
-
-# =========================================================
-# VERIFIKASI MANUAL
-# =========================================================
-
-st.divider()
-
-st.subheader("✍️ Verifikasi Klasifikasi Manual")
-
-st.caption("""
-Petugas dapat mengoreksi hasil klasifikasi otomatis.
-Gunakan hasil pemeriksaan konsep, metode pengumpulan,
-dan proses pengolahan data sebagai dasar keputusan.
-""")
-
-verify_df = df[
-    df["Klasifikasi Final"] == "Perlu Verifikasi"
-].copy()
-
-if not verify_df.empty:
-
-    st.write(
-        f"Terdapat {len(verify_df)} dataset yang memerlukan verifikasi."
-    )
-
-    edited = st.data_editor(
-        verify_df[
-            [
-                "ID",
-                "Nama Dataset",
-                "Produsen Data",
-                "Klasifikasi Final",
-                "Status Verifikasi"
-            ]
-        ],
-        use_container_width=True,
-        hide_index=True,
-        disabled=[
-            "ID",
-            "Nama Dataset",
-            "Produsen Data"
-        ],
-        column_config={
-            "Klasifikasi Final": st.column_config.SelectboxColumn(
-                "Klasifikasi Final",
-                options=[
-                    "Statistik",
-                    "Bukan Statistik",
-                    "Perlu Verifikasi"
-                ]
-            ),
-            "Status Verifikasi": st.column_config.SelectboxColumn(
-                "Status Verifikasi",
-                options=[
-                    "Belum Diverifikasi",
-                    "Sudah Diverifikasi"
-                ]
-            )
-        }
-    )
-
-    if st.button("💾 Simpan Hasil Verifikasi"):
-
-        for _, row in edited.iterrows():
-
-            mask = (
-                df["ID"].astype(str)
-                == str(row["ID"])
-            )
-
-            df.loc[
-                mask,
-                "Klasifikasi Final"
-            ] = row["Klasifikasi Final"]
-
-            df.loc[
-                mask,
-                "Status Verifikasi"
-            ] = row["Status Verifikasi"]
-
-        st.session_state.df = df
-
-        st.success("Hasil verifikasi berhasil disimpan.")
-
-        st.rerun()
-
-else:
-    st.success(
-        "Tidak ada dataset berstatus Perlu Verifikasi "
-        "berdasarkan klasifikasi saat ini."
-    )
-
-# =========================================================
-# EKSPOR EXCEL
-# =========================================================
-
-st.divider()
-
-st.subheader("📥 Ekspor Hasil Klasifikasi")
-
-def to_excel(data):
-
-    output = BytesIO()
+    output = io.BytesIO()
 
     with pd.ExcelWriter(
         output,
@@ -875,46 +846,676 @@ def to_excel(data):
             sheet_name="Seluruh Dataset"
         )
 
-        for category in [
-            "Statistik",
-            "Bukan Statistik",
-            "Perlu Verifikasi"
-        ]:
+        statistik = data[
+            data["Klasifikasi Final"] == "Statistik"
+        ]
 
-            subset = data[
-                data["Klasifikasi Final"] == category
-            ]
+        bukan = data[
+            data["Klasifikasi Final"] == "Bukan Statistik"
+        ]
 
-            subset.to_excel(
-                writer,
-                index=False,
-                sheet_name=category[:31]
-            )
+        verifikasi = data[
+            data["Klasifikasi Final"] == "Perlu Verifikasi"
+        ]
 
-        summary = (
+        statistik.to_excel(
+            writer,
+            index=False,
+            sheet_name="Data Statistik"
+        )
+
+        bukan.to_excel(
+            writer,
+            index=False,
+            sheet_name="Bukan Statistik"
+        )
+
+        verifikasi.to_excel(
+            writer,
+            index=False,
+            sheet_name="Perlu Verifikasi"
+        )
+
+        ringkasan = (
             data["Klasifikasi Final"]
             .value_counts()
             .rename_axis("Klasifikasi")
             .reset_index(name="Jumlah Dataset")
         )
 
-        summary.to_excel(
+        ringkasan.to_excel(
             writer,
             index=False,
-            sheet_name="Rekapitulasi"
+            sheet_name="Ringkasan"
         )
+
+        # Pengaturan lebar kolom
+        for worksheet in writer.sheets.values():
+
+            worksheet.freeze_panes = "A2"
+            worksheet.auto_filter.ref = (
+                worksheet.dimensions
+            )
+
+            for column_cells in worksheet.columns:
+
+                max_length = 0
+
+                column_letter = (
+                    column_cells[0].column_letter
+                )
+
+                for cell in column_cells:
+
+                    try:
+                        max_length = max(
+                            max_length,
+                            len(str(cell.value or ""))
+                        )
+                    except Exception:
+                        pass
+
+                worksheet.column_dimensions[
+                    column_letter
+                ].width = min(
+                    max(max_length + 2, 12),
+                    50
+                )
 
     output.seek(0)
 
-    return output.getvalue()
+    return output
 
 
-excel_data = to_excel(df)
+# ============================================================
+# 7. HEADER APLIKASI
+# ============================================================
+
+st.title("📊 Klasifikasi Dataset GALURA")
+
+st.caption(
+    "Identifikasi awal data statistik dan bukan statistik "
+    "pada Open Data Jawa Barat."
+)
+
+st.markdown(
+    """
+    Aplikasi ini membantu mengidentifikasi karakteristik
+    dataset berdasarkan nama, deskripsi, topik, dan tag.
+
+    Hasil klasifikasi otomatis merupakan rekomendasi awal
+    yang tetap memerlukan verifikasi substantif.
+    """
+)
+
+st.divider()
+
+
+# ============================================================
+# 8. SIDEBAR
+# ============================================================
+
+with st.sidebar:
+
+    st.header("Pengaturan")
+
+    st.markdown(
+        """
+        **Sumber data**
+
+        GALURA Open Data Jawa Barat
+
+        **Wilayah**
+
+        Provinsi Jawa Barat (32)
+
+        **Kategori API**
+
+        - dataset
+        - dataset_kabkot
+        """
+    )
+
+    st.divider()
+
+    st.markdown(
+        """
+        **Kategori klasifikasi**
+
+        - Statistik
+        - Bukan Statistik
+        - Perlu Verifikasi
+        """
+    )
+
+    st.caption(
+        "Klasifikasi otomatis menggunakan pendekatan "
+        "berbasis kata kunci dan karakteristik dataset."
+    )
+
+
+# ============================================================
+# 9. PENGAMBILAN DATA DARI BROWSER
+# ============================================================
+
+st.subheader("1. Pengambilan Data")
+
+st.info(
+    "Klik tombol berikut untuk mengambil data langsung "
+    "dari API GALURA melalui browser Anda."
+)
+
+# Pastikan komponen memiliki atribut state yang tersedia
+hasil_browser = galura_component(
+    key="galura_browser_fetch",
+    default={
+        "datasets": [],
+        "fetch_error": "",
+        "fetch_count": 0,
+        "fetch_timestamp": ""
+    },
+    on_datasets_change=lambda: None,
+    on_fetch_error_change=lambda: None,
+    on_fetch_count_change=lambda: None,
+    on_fetch_timestamp_change=lambda: None
+)
+
+# Simpan data yang diterima dari browser
+if getattr(hasil_browser, "datasets", None):
+
+    data_baru = hasil_browser.datasets
+
+    if isinstance(data_baru, list) and len(data_baru) > 0:
+
+        st.session_state["galura_raw_data"] = data_baru
+
+        st.session_state["galura_fetch_timestamp"] = (
+            getattr(
+                hasil_browser,
+                "fetch_timestamp",
+                ""
+            )
+        )
+
+        st.session_state["galura_fetch_count"] = len(
+            data_baru
+        )
+
+# Tampilkan error
+error_browser = getattr(
+    hasil_browser,
+    "fetch_error",
+    ""
+)
+
+if error_browser:
+
+    st.error(
+        "Gagal mengambil data GALURA: " +
+        str(error_browser)
+    )
+
+# Informasi data
+if "galura_raw_data" in st.session_state:
+
+    jumlah_raw = len(
+        st.session_state["galura_raw_data"]
+    )
+
+    st.success(
+        f"{jumlah_raw:,} dataset telah tersedia "
+        "di sesi aplikasi."
+    )
+
+    waktu_ambil = st.session_state.get(
+        "galura_fetch_timestamp",
+        ""
+    )
+
+    if waktu_ambil:
+        st.caption(
+            "Waktu pengambilan: " + waktu_ambil
+        )
+
+else:
+
+    st.warning(
+        "Belum ada data. Silakan klik tombol "
+        "'Ambil Data dari GALURA'."
+    )
+
+st.divider()
+
+
+# ============================================================
+# 10. NORMALISASI DAN KLASIFIKASI
+# ============================================================
+
+if "galura_raw_data" not in st.session_state:
+
+    st.stop()
+
+raw_data = st.session_state["galura_raw_data"]
+
+if not raw_data:
+
+    st.warning("Data GALURA kosong.")
+
+    st.stop()
+
+# Hindari klasifikasi ulang apabila data sumber tidak berubah
+if (
+    "galura_processed_data" not in st.session_state
+    or st.session_state.get("galura_processed_source_count")
+    != len(raw_data)
+):
+
+    with st.spinner(
+        "Menormalisasi dan mengklasifikasikan dataset..."
+    ):
+
+        df_normal = normalize_data(raw_data)
+
+        df_hasil = run_classification(df_normal)
+
+        df_hasil["Klasifikasi Final"] = (
+            df_hasil["Klasifikasi Otomatis"]
+        )
+
+        st.session_state["galura_processed_data"] = (
+            df_hasil
+        )
+
+        st.session_state[
+            "galura_processed_source_count"
+        ] = len(raw_data)
+
+
+df = st.session_state["galura_processed_data"].copy()
+
+
+# ============================================================
+# 11. DASHBOARD RINGKASAN
+# ============================================================
+
+st.subheader("2. Ringkasan Hasil Klasifikasi")
+
+jumlah_total = len(df)
+
+jumlah_statistik = (
+    df["Klasifikasi Final"] == "Statistik"
+).sum()
+
+jumlah_bukan = (
+    df["Klasifikasi Final"] == "Bukan Statistik"
+).sum()
+
+jumlah_verifikasi = (
+    df["Klasifikasi Final"] == "Perlu Verifikasi"
+).sum()
+
+persentase_statistik = (
+    jumlah_statistik / jumlah_total * 100
+    if jumlah_total else 0
+)
+
+persentase_bukan = (
+    jumlah_bukan / jumlah_total * 100
+    if jumlah_total else 0
+)
+
+persentase_verifikasi = (
+    jumlah_verifikasi / jumlah_total * 100
+    if jumlah_total else 0
+)
+
+col1, col2, col3, col4 = st.columns(4)
+
+col1.metric(
+    "Total Dataset",
+    f"{jumlah_total:,}"
+)
+
+col2.metric(
+    "Data Statistik",
+    f"{jumlah_statistik:,}",
+    f"{persentase_statistik:.1f}%"
+)
+
+col3.metric(
+    "Bukan Statistik",
+    f"{jumlah_bukan:,}",
+    f"{persentase_bukan:.1f}%"
+)
+
+col4.metric(
+    "Perlu Verifikasi",
+    f"{jumlah_verifikasi:,}",
+    f"{persentase_verifikasi:.1f}%"
+)
+
+st.divider()
+
+
+# ============================================================
+# 12. GRAFIK KLASIFIKASI
+# ============================================================
+
+st.subheader("3. Komposisi Klasifikasi")
+
+ringkasan = pd.DataFrame({
+    "Klasifikasi": [
+        "Statistik",
+        "Bukan Statistik",
+        "Perlu Verifikasi"
+    ],
+    "Jumlah": [
+        jumlah_statistik,
+        jumlah_bukan,
+        jumlah_verifikasi
+    ]
+})
+
+col_chart1, col_chart2 = st.columns(2)
+
+with col_chart1:
+
+    st.markdown("**Jumlah berdasarkan klasifikasi**")
+
+    st.bar_chart(
+        ringkasan.set_index("Klasifikasi"),
+        y="Jumlah"
+    )
+
+with col_chart2:
+
+    st.markdown("**Persentase klasifikasi**")
+
+    st.dataframe(
+        pd.DataFrame({
+            "Klasifikasi": [
+                "Statistik",
+                "Bukan Statistik",
+                "Perlu Verifikasi"
+            ],
+            "Jumlah": [
+                jumlah_statistik,
+                jumlah_bukan,
+                jumlah_verifikasi
+            ],
+            "Persentase": [
+                f"{persentase_statistik:.2f}%",
+                f"{persentase_bukan:.2f}%",
+                f"{persentase_verifikasi:.2f}%"
+            ]
+        }),
+        hide_index=True,
+        use_container_width=True
+    )
+
+st.divider()
+
+
+# ============================================================
+# 13. DISTRIBUSI DATA BERDASARKAN INSTANSI
+# ============================================================
+
+st.subheader("4. Distribusi Dataset per Instansi")
+
+if "Instansi" in df.columns:
+
+    distribusi = (
+        df["Instansi"]
+        .replace("", "Instansi tidak diketahui")
+        .value_counts()
+        .head(20)
+        .rename_axis("Instansi")
+        .reset_index(name="Jumlah Dataset")
+    )
+
+    st.dataframe(
+        distribusi,
+        use_container_width=True,
+        hide_index=True
+    )
+
+
+st.divider()
+
+
+# ============================================================
+# 14. FILTER DATASET
+# ============================================================
+
+st.subheader("5. Daftar Dataset")
+
+col_filter1, col_filter2 = st.columns(2)
+
+with col_filter1:
+
+    pilihan_klasifikasi = st.multiselect(
+        "Filter klasifikasi",
+        options=KATEGORI,
+        default=KATEGORI
+    )
+
+with col_filter2:
+
+    daftar_instansi = sorted(
+        [
+            x for x in df["Instansi"].dropna().unique()
+            if str(x).strip()
+        ]
+    )
+
+    pilihan_instansi = st.multiselect(
+        "Filter instansi",
+        options=daftar_instansi,
+        default=[]
+    )
+
+kata_kunci = st.text_input(
+    "Cari nama dataset, deskripsi, topik, atau tag"
+)
+
+df_filter = df.copy()
+
+if pilihan_klasifikasi:
+
+    df_filter = df_filter[
+        df_filter["Klasifikasi Final"].isin(
+            pilihan_klasifikasi
+        )
+    ]
+
+if pilihan_instansi:
+
+    df_filter = df_filter[
+        df_filter["Instansi"].isin(
+            pilihan_instansi
+        )
+    ]
+
+if kata_kunci:
+
+    kolom_pencarian = [
+        "Nama Dataset",
+        "Deskripsi",
+        "Topik",
+        "Instansi",
+        "Tags"
+    ]
+
+    mask = pd.Series(
+        False,
+        index=df_filter.index
+    )
+
+    for kolom in kolom_pencarian:
+
+        mask |= (
+            df_filter[kolom]
+            .fillna("")
+            .astype(str)
+            .str.contains(
+                kata_kunci,
+                case=False,
+                regex=False
+            )
+        )
+
+    df_filter = df_filter[mask]
+
+st.caption(
+    f"Menampilkan {len(df_filter):,} dari "
+    f"{jumlah_total:,} dataset."
+)
+
+kolom_tampil = [
+    "Nama Dataset",
+    "Instansi",
+    "Topik",
+    "Kategori API",
+    "Klasifikasi Otomatis",
+    "Klasifikasi Final",
+    "Alasan Klasifikasi"
+]
+
+st.dataframe(
+    df_filter[
+        [
+            kolom for kolom in kolom_tampil
+            if kolom in df_filter.columns
+        ]
+    ],
+    use_container_width=True,
+    hide_index=True,
+    height=450
+)
+
+
+st.divider()
+
+
+# ============================================================
+# 15. VERIFIKASI DAN KOREKSI MANUAL
+# ============================================================
+
+st.subheader("6. Verifikasi dan Koreksi Klasifikasi")
+
+st.markdown(
+    """
+    Hasil klasifikasi otomatis dapat dikoreksi oleh petugas.
+    Gunakan kolom **Klasifikasi Final** untuk menetapkan
+    klasifikasi yang telah diverifikasi.
+    """
+)
+
+st.warning(
+    "Klasifikasi otomatis bukan keputusan final. "
+    "Pastikan substansi dataset diperiksa sebelum "
+    "menetapkan klasifikasi."
+)
+
+df_edit = df.copy()
+
+# Tambahkan nomor urut agar identitas baris tetap tersedia
+df_edit.insert(
+    0,
+    "Nomor",
+    range(1, len(df_edit) + 1)
+)
+
+kolom_edit = [
+    "Nomor",
+    "Nama Dataset",
+    "Instansi",
+    "Klasifikasi Otomatis",
+    "Klasifikasi Final",
+    "Alasan Klasifikasi"
+]
+
+df_edit = df_edit[kolom_edit]
+
+hasil_edit = st.data_editor(
+    df_edit,
+    use_container_width=True,
+    hide_index=True,
+    height=500,
+    disabled=[
+        "Nomor",
+        "Nama Dataset",
+        "Instansi",
+        "Klasifikasi Otomatis",
+        "Alasan Klasifikasi"
+    ],
+    column_config={
+        "Klasifikasi Final": st.column_config.SelectboxColumn(
+            "Klasifikasi Final",
+            options=KATEGORI,
+            required=True
+        )
+    },
+    key="editor_klasifikasi_galura"
+)
+
+if st.button(
+    "💾 Simpan Hasil Verifikasi",
+    type="primary"
+):
+
+    for index, row in hasil_edit.iterrows():
+
+        nomor = int(row["Nomor"]) - 1
+
+        if 0 <= nomor < len(df):
+
+            df.at[
+                nomor,
+                "Klasifikasi Final"
+            ] = row["Klasifikasi Final"]
+
+    st.session_state["galura_processed_data"] = df
+
+    st.success(
+        "Hasil verifikasi berhasil disimpan "
+        "dalam sesi aplikasi."
+    )
+
+    st.rerun()
+
+
+st.divider()
+
+
+# ============================================================
+# 16. EKSPOR EXCEL
+# ============================================================
+
+st.subheader("7. Unduh Hasil Klasifikasi")
+
+st.markdown(
+    """
+    File Excel berisi:
+
+    1. Seluruh Dataset
+    2. Data Statistik
+    3. Bukan Statistik
+    4. Perlu Verifikasi
+    5. Ringkasan
+    """
+)
+
+excel_file = create_excel(df)
 
 st.download_button(
-    label="⬇️ Download Hasil Klasifikasi Excel",
-    data=excel_data,
-    file_name="hasil_klasifikasi_galura.xlsx",
+    label="📥 Unduh Hasil Klasifikasi Excel",
+    data=excel_file,
+    file_name=(
+        "Hasil_Klasifikasi_GALURA_"
+        + datetime.now().strftime("%Y%m%d_%H%M%S")
+        + ".xlsx"
+    ),
     mime=(
         "application/vnd.openxmlformats-officedocument."
         "spreadsheetml.sheet"
@@ -922,7 +1523,64 @@ st.download_button(
     type="primary"
 )
 
+
+# ============================================================
+# 17. CATATAN METODOLOGI
+# ============================================================
+
+with st.expander("Catatan Metodologi Klasifikasi"):
+
+    st.markdown(
+        """
+        ### Dasar konseptual
+
+        Klasifikasi perlu mempertimbangkan substansi data,
+        bukan sekadar keberadaan angka atau kata tertentu.
+
+        **Data statistik** pada prinsipnya merupakan data
+        yang dihasilkan melalui kegiatan statistik untuk
+        menggambarkan karakteristik suatu populasi atau
+        fenomena, termasuk hasil pengolahan dan penyajian
+        data administrasi untuk tujuan statistik.
+
+        **Data bukan statistik** dapat berupa catatan
+        administrasi, daftar individu, register, dokumen,
+        atau informasi operasional yang belum diolah
+        menjadi informasi statistik.
+
+        ### Prinsip penting
+
+        - Data administrasi dapat menjadi sumber data statistik.
+        - Data yang memiliki angka belum tentu merupakan data statistik.
+        - Data agregat belum otomatis memenuhi seluruh
+          persyaratan kegiatan statistik.
+        - Dataset perlu diperiksa berdasarkan tujuan,
+          unit analisis, metode pengumpulan, pengolahan,
+          dan penyajiannya.
+
+        ### Dasar regulasi untuk pemeriksaan lebih lanjut
+
+        - Undang-Undang Nomor 16 Tahun 1997 tentang Statistik.
+        - Peraturan BPS Nomor 5 Tahun 2020 tentang Petunjuk
+          Teknis Metadata Statistik.
+        - Peraturan BPS Nomor 4 Tahun 2020 tentang Petunjuk
+          Teknis Standar Data Statistik.
+        - Peraturan BPS Nomor 10 Tahun 2023 tentang
+          Standar Data Statistik.
+
+        ### Batasan aplikasi
+
+        Klasifikasi dalam aplikasi ini menggunakan
+        pendekatan kata kunci dan bukan pemeriksaan
+        metodologi statistik secara menyeluruh.
+
+        Hasilnya harus diperlakukan sebagai klasifikasi
+        awal dan divalidasi oleh petugas yang berwenang.
+        """
+    )
+
+
 st.caption(
-    f"Terakhir diperbarui: "
-    f"{st.session_state.get('sync_time', 'Belum tersedia')}"
+    "Aplikasi Klasifikasi Dataset GALURA | "
+    "Provinsi Jawa Barat"
 )
